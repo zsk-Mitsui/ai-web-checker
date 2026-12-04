@@ -38,9 +38,6 @@ def check_password():
 if not check_password():
     st.stop()
 
-st.title("🔍 Web検品ディレクター Pro")
-st.caption("Ver. 58.0 | フリーズ防止・高速HEADチェック ＆ リアルタイムステータス")
-
 INTERNAL_API_KEY = st.secrets.get("GEMINI_API_KEY", "")
 
 # --- 3. ネットワーク設定 ---
@@ -69,41 +66,59 @@ def get_session():
     session.mount("http://", adapter)
     return session
 
-# --- 4. AIモデル設定 ---
+# --- 4. AIモデルリスト取得（Flash優先＆フォールバック用） ---
 @st.cache_resource
-def load_ai_model(api_key):
+def get_candidate_models(api_key):
     try:
         genai.configure(api_key=api_key)
-        available_models = [m.name for m in genai.list_models() if 'generateContent' in m.supported_generation_methods]
-        target = next((m for m in ["models/gemini-1.5-pro", "models/gemini-1.5-flash"] if m in available_models), available_models[0] if available_models else None)
-        return genai.GenerativeModel(target) if target else None
-    except:
-        return None
+        available = [m.name for m in genai.list_models() if 'generateContent' in m.supported_generation_methods]
+        
+        # クォータ上限が緩いFlash系を最優先に並べ替え
+        preferred_order = [
+            "models/gemini-2.5-flash",
+            "models/gemini-2.0-flash",
+            "models/gemini-2.0-flash-lite",
+            "models/gemini-1.5-flash",
+            "models/gemini-1.5-flash-latest",
+            "models/gemini-2.5-pro",
+            "models/gemini-1.5-pro"
+        ]
+        sorted_models = [m for m in preferred_order if m in available]
+        # リストにない利用可能モデル（flash系優先）も後ろに追加
+        for m in available:
+            if m not in sorted_models and ("flash" in m.lower() or "pro" in m.lower()):
+                sorted_models.append(m)
+        return sorted_models if sorted_models else available
+    except Exception:
+        return []
 
-# --- AIリトライ関数 ---
-def generate_ai_content_with_retry(model, full_prompt, max_retries=2):
+# --- AIリトライ＆モデル自動切替関数 ---
+def generate_ai_content_with_fallback(candidate_models, full_prompt):
     last_err = ""
-    for attempt in range(max_retries):
-        try:
-            res = model.generate_content(full_prompt, request_options={"timeout": 45})
-            if not res.candidates or not res.text:
-                if res.prompt_feedback and res.prompt_feedback.block_reason:
-                    return "", f"AIブロック ({res.prompt_feedback.block_reason})"
-                return "", "空の応答"
-            return res.text.strip(), None
-        except Exception as e:
-            err_str = str(e)
-            last_err = err_str
-            if "429" in err_str or "quota" in err_str.lower():
-                time.sleep(2 * (attempt + 1))
-            else:
-                time.sleep(1)
+    for model_name in candidate_models[:3]:  # 最大3つのモデルを順に試す
+        model = genai.GenerativeModel(model_name)
+        for attempt in range(2):
+            try:
+                res = model.generate_content(full_prompt, request_options={"timeout": 45})
+                if not res.candidates or not res.text:
+                    if res.prompt_feedback and res.prompt_feedback.block_reason:
+                        return "", f"AIブロック ({res.prompt_feedback.block_reason})"
+                    return "", "空の応答"
+                return res.text.strip(), None
+            except Exception as e:
+                err_str = str(e)
+                last_err = err_str
+                if "429" in err_str or "quota" in err_str.lower():
+                    # クォータ超過なら少し待って、ダメなら次のモデルへ即切替
+                    time.sleep(2)
+                    break
+                else:
+                    time.sleep(1)
     return "", last_err
 
 # --- 5. 個別ページ検品エンジン ---
-def inspect_single_page(url, model, session, auth_info, reported_dead_assets, global_checked_assets):
+def inspect_single_page(url, candidate_models, session, auth_info, reported_dead_assets, global_checked_assets):
     try:
-        # メインHTML取得（接続5秒、読込15秒で短縮）
         res = session.get(url, auth=auth_info, timeout=(5, 15), verify=False)
         res.encoding = res.apparent_encoding
         if res.status_code != 200:
@@ -123,12 +138,11 @@ def inspect_single_page(url, model, session, auth_info, reported_dead_assets, gl
             if content.startswith(('http', '/', '.')) or any(ext in content.lower() for ext in ['.jpg','.png','.webp','.svg','.ico']):
                 assets.add(urljoin(effective_base, content))
 
-        # リンク切れチェック（HEADリクエスト優先でタイムアウト3秒）
+        # リンク切れチェック
         dead_list = []
         for a_url in assets:
             if a_url not in global_checked_assets:
                 try:
-                    # まずHEADで素早く存在チェック、拒否されたらGET
                     a_res = session.head(a_url, auth=auth_info, timeout=3, verify=False, allow_redirects=True)
                     if a_res.status_code in [404, 405]:
                         a_res = session.get(a_url, auth=auth_info, timeout=3, verify=False, stream=True)
@@ -172,7 +186,7 @@ def inspect_single_page(url, model, session, auth_info, reported_dead_assets, gl
         
         full_prompt = prompt + "\n\n行番号付きHTMLソース:\n" + numbered_html[:25000]
         
-        ai_raw_text, ai_err = generate_ai_content_with_retry(model, full_prompt)
+        ai_raw_text, ai_err = generate_ai_content_with_fallback(candidate_models, full_prompt)
         
         if ai_err:
             short_err = ai_err[:120].replace('\n', ' ')
@@ -197,6 +211,12 @@ def inspect_single_page(url, model, session, auth_info, reported_dead_assets, gl
         return {"url": url, "issue": f"⚠️ 解析エラー: {str(e)}"}
 
 # --- 6. UI ---
+st.title("🔍 Web検品ディレクター Pro")
+
+candidate_models = get_candidate_models(INTERNAL_API_KEY) if INTERNAL_API_KEY else []
+active_model_label = candidate_models[0].replace("models/", "") if candidate_models else "未検出"
+st.caption(f"Ver. 59.0 | クォータ回避・モデル自動切替版（優先モデル: {active_model_label}）")
+
 st.sidebar.title("🛠 設定")
 b_user = st.sidebar.text_input("Basic認証 ユーザー名")
 b_pass = st.sidebar.text_input("Basic認証 パスワード", type="password")
@@ -207,9 +227,8 @@ if uploaded_file and INTERNAL_API_KEY:
     date_str = datetime.date.today().strftime('%Y-%m-%d')
     report_name = f"{sitemap_stem}_report_{date_str}.html"
     
-    model = load_ai_model(INTERNAL_API_KEY)
-    if not model:
-        st.error("AIモデル初期化失敗。APIキーの設定を確認してください。")
+    if not candidate_models:
+        st.error("利用可能なAIモデルが見つかりませんでした。APIキーの設定を確認してください。")
         st.stop()
 
     content = uploaded_file.read().decode("utf-8")
@@ -217,7 +236,7 @@ if uploaded_file and INTERNAL_API_KEY:
     unique_urls = list(dict.fromkeys([u for u in urls if u.startswith('http')]))
 
     if not unique_urls:
-        st.warning("有効なURL（httpから始まるURL）が見つかりませんでした。テキストまたはXMLの内容を確認してください。")
+        st.warning("有効なURL（httpから始まるURL）が見つかりませんでした。")
 
     if st.button(f"{len(unique_urls)} ページの並列検品を開始"):
         results = []
@@ -227,7 +246,7 @@ if uploaded_file and INTERNAL_API_KEY:
         status_box.info("🚀 接続と検品処理を開始しています...")
 
         with ThreadPoolExecutor(max_workers=2) as executor:
-            tasks = {executor.submit(inspect_single_page, u, model, get_session(), (b_user, b_pass) if b_user else None, reported_dead, checked_cache): u for u in unique_urls}
+            tasks = {executor.submit(inspect_single_page, u, candidate_models, get_session(), (b_user, b_pass) if b_user else None, reported_dead, checked_cache): u for u in unique_urls}
             for i, future in enumerate(as_completed(tasks)):
                 res_data = future.result()
                 results.append(res_data)
